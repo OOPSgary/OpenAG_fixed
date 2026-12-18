@@ -12,11 +12,15 @@ This tool keeps the same semantic patch:
     cmp byte [rax+8],0 ; je ...
  -> mov byte [rax+8],1 ; nop ; nop
 
-and supports both the old and the new x64 code layout.
+and supports both the old and the new x64 code layout. When no path is given
+it auto-detects Antigravity using the same discovery rules as the old patcher
+(PATH, registry uninstall entries, LOCALAPPDATA/Program Files/Scoop, etc.).
 """
 from __future__ import annotations
 
 import argparse
+import glob
+import json
 import mmap
 import os
 import re
@@ -64,19 +68,159 @@ GATES = [
 ]
 
 
-def find_target(path: Path) -> Path:
-    if path.is_file():
-        return path
-    if path.is_dir():
+# ---------------------------------------------------------------------------
+# Auto-detection (same rules as the old OpenAG patcher manager/discovery.py)
+# ---------------------------------------------------------------------------
+
+def clean_path(raw_path: str) -> str:
+    return raw_path.strip().strip('"').strip("'")
+
+
+def dedup_newest(paths: list[str]) -> list[str]:
+    existing = {p for p in paths if p and os.path.exists(p)}
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in sorted(existing, key=lambda x: os.path.getmtime(x), reverse=True):
+        key = os.path.normcase(os.path.realpath(p))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def win_candidate_roots() -> list[str]:
+    out: list[str] = []
+    for var in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "ProgramData", "APPDATA"):
+        p = os.environ.get(var)
+        if p:
+            out.append(os.path.join(p, "Programs"))
+            out.append(p)
+    up = os.environ.get("USERPROFILE", "")
+    if up:
+        out.append(os.path.join(up, "scoop", "apps"))
+    scoop = os.environ.get("SCOOP", "")
+    if scoop:
+        out.append(os.path.join(scoop, "apps"))
+    try:
+        import winreg
+
+        hives = [winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE]
+        subkeys = [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ]
+        for hive in hives:
+            for subkey in subkeys:
+                try:
+                    with winreg.OpenKey(hive, subkey) as key:
+                        info_key = winreg.QueryInfoKey(key)
+                    for i in range(info_key[0]):
+                        try:
+                            name = winreg.EnumKey(key, i)
+                            with winreg.OpenKey(key, name) as sub:
+                                try:
+                                    disp, _ = winreg.QueryValueEx(sub, "DisplayName")
+                                except OSError:
+                                    continue
+                                if disp and "antigravity" in str(disp).lower():
+                                    try:
+                                        loc, _ = winreg.QueryValueEx(sub, "InstallLocation")
+                                    except OSError:
+                                        continue
+                                    if loc:
+                                        out.append(loc)
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+    except ImportError:
+        pass
+    return [p for p in out if p and os.path.isdir(p)]
+
+
+def posix_candidate_roots() -> list[str]:
+    home = os.path.expanduser("~")
+    if os.environ.get("SUDO_USER"):
+        try:
+            import pwd
+
+            home = pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir
+        except Exception:
+            pass
+    out = ["/opt", "/usr/share", "/usr/lib", "/usr/local/share", "/usr/local/lib"]
+    if sys.platform == "darwin":
+        out.append("/Applications")
+        if home:
+            out.append(os.path.join(home, "Applications"))
+    else:
+        out.append(os.path.expanduser("~/Applications"))
+    if home:
+        out.append(os.path.join(home, ".local/share"))
+    else:
+        out.append(os.path.expanduser("~/.local/share"))
+    return [p for p in out if p and os.path.isdir(p)]
+
+
+def find_manager_binary() -> Path | None:
+    rel = os.path.join(
+        "resources", "bin", "language_server" + (".exe" if os.name == "nt" else "")
+    )
+    w = shutil.which("language_server")
+    if w:
+        return Path(w)
+
+    cands: list[str] = []
+    if os.name == "nt":
+        for root in win_candidate_roots():
+            cands += glob.glob(os.path.join(root, "*ntigravity*", rel))
+            cands += glob.glob(os.path.join(root, "*ntigravity*", "*", rel))
+            direct = os.path.join(root, rel)
+            if os.path.isfile(direct):
+                cands.append(direct)
+    else:
+        for root in posix_candidate_roots():
+            cands += glob.glob(os.path.join(root, "*ntigravity*", rel))
+            cands += glob.glob(os.path.join(root, "*ntigravity*", "*", rel))
+            if sys.platform == "darwin":
+                cands += glob.glob(
+                    os.path.join(root, "*ntigravity*.app", "Contents", "Resources", "bin", "language_server")
+                )
+                cands += glob.glob(
+                    os.path.join(root, "*ntigravity*.app", "Contents", "resources", "bin", "language_server")
+                )
+            direct = os.path.join(root, rel)
+            if os.path.isfile(direct):
+                cands.append(direct)
+
+    deduped = dedup_newest(cands)
+    return Path(deduped[0]) if deduped else None
+
+
+def find_target(path: str | Path | None) -> Path:
+    if path is None:
+        detected = find_manager_binary()
+        if detected is None:
+            raise FileNotFoundError(
+                "Antigravity language_server not found automatically; "
+                "pass the Antigravity installation folder or language_server path"
+            )
+        print(f"Auto-detected Antigravity: {detected}")
+        return detected
+
+    p = Path(path)
+    if p.is_file():
+        return p
+    if p.is_dir():
         for rel in (
             Path("resources/bin/language_server.exe"),
             Path("resources/bin/language_server"),
             Path("language_server.exe"),
             Path("language_server"),
         ):
-            p = path / rel
-            if p.is_file():
-                return p
+            q = p / rel
+            if q.is_file():
+                return q
     raise FileNotFoundError(f"language_server target not found under: {path}")
 
 
@@ -99,8 +243,6 @@ def read_version(server: Path) -> str | None:
     else:
         return None
     try:
-        import json
-
         with open(asar, "rb") as f:
             _, header_size, _, json_size = struct.unpack("<IIII", f.read(16))
             header = json.loads(f.read(json_size).decode("utf-8"))
@@ -123,18 +265,37 @@ def detect(data: bytes | mmap.mmap) -> tuple[str, int | None, Gate | None]:
     return "unknown", None, None
 
 
+def file_equal(a: Path, b: Path) -> bool:
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        while True:
+            ca = fa.read(1024 * 1024)
+            cb = fb.read(1024 * 1024)
+            if ca != cb:
+                return False
+            if not ca:
+                return True
+
+
+def hexdump_at(off: int, target: Path, n: int = 24) -> str:
+    with open(target, "rb") as f:
+        f.seek(off)
+        return f.read(n).hex()
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description="Fix/patch Antigravity 2.0 language_server.exe (auto-detects install path if omitted)"
+    )
     ap.add_argument(
         "target",
         nargs="?",
-        default=r"D:\agv_fd\antigravity",
-        help="language_server.exe or Antigravity installation folder",
+        default=None,
+        help="optional language_server.exe or Antigravity installation folder",
     )
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    target = find_target(Path(args.target))
+    target = find_target(args.target)
     size = target.stat().st_size
     version = read_version(target)
     print(f"Target : {target}")
@@ -165,10 +326,10 @@ def main() -> int:
         print("Status : gate signature not found (unsupported build)")
         return 1
 
-    print(f"Status : unpatched")
+    print("Status : unpatched")
     print(f"Gate   : {gate.name}")
     print(f"Offset : file 0x{off:x}")
-    print(f"Before : {argv_bytes(off, target)}")
+    print(f"Before : {hexdump_at(off, target)}")
 
     if args.dry_run:
         print("Dry run: no changes written.")
@@ -189,7 +350,7 @@ def main() -> int:
     with open(target, "rb") as f:
         f.seek(off)
         orig = f.read(len(FIX))
-    if orig != b"\x80\x78\x08\x00\x74" + orig[5:6]:
+    if orig[:5] != b"\x80\x78\x08\x00\x74":
         raise RuntimeError(f"unexpected bytes before patch: {orig.hex()}")
 
     with open(target, "r+b") as f:
@@ -203,33 +364,16 @@ def main() -> int:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
             state2, off2, gate2 = detect(mm)
-            before_after = bytes(mm[off : off + 24])
+            after_bytes = bytes(mm[off : off + 24])
         finally:
             mm.close()
     if state2 != "patched" or gate2 is None:
         raise RuntimeError("verification failed after write")
 
-    print(f"After  : {before_after.hex()}")
+    print(f"After  : {after_bytes.hex()}")
     print(f"Result : PATCH COMPLETE ({gate2.name}) at file 0x{off2:x}")
     print("Restart Antigravity for the change to take effect.")
     return 0
-
-
-def file_equal(a: Path, b: Path) -> bool:
-    with open(a, "rb") as fa, open(b, "rb") as fb:
-        while True:
-            ca = fa.read(1024 * 1024)
-            cb = fb.read(1024 * 1024)
-            if ca != cb:
-                return False
-            if not ca:
-                return True
-
-
-def argv_bytes(off: int, target: Path) -> str:
-    with open(target, "rb") as f:
-        f.seek(off)
-        return f.read(24).hex()
 
 
 if __name__ == "__main__":
