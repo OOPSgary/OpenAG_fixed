@@ -6,7 +6,9 @@ OpenAG 1.3.8's x64 signature expects:
 
 Antigravity 2.41.3's language_server.exe changed the token copy to a disp32
 load (mov rdx,[rsp+0x88]) and also writes [rax+0x68], so that signature no
-longer matches.
+longer matches. Antigravity 2.43.1 moved the second arg from [rsp+0x88] to
+[rsp+0x98] (and the other one to [rsp+0xa0]), so the offsets are matched as
+wildcards in the newest gate.
 
 This tool keeps the same semantic patch:
     cmp byte [rax+8],0 ; je ...
@@ -61,16 +63,272 @@ GATES = [
     ),
     # Antigravity 2.41.3 layout (disp32 token copy + extra +0x68 field)
     Gate(
-        "x64 2.41.3+ (disp32)",
+        "x64 2.41.3 (disp32)",
         rb"\x80\x78\x08\x00\x74.\x48\x8b\x94\x24\x88\x00\x00\x00\x48\x89\x50\x60",
         rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24\x88\x00\x00\x00\x48\x89\x50\x60",
+    ),
+    # Antigravity 2.43.1+ layout: two disp32 stack loads, copied to
+    # [rax+0x60] and [rax+0x68].
+    Gate(
+        "x64 2.43.1+ (disp32, +0x60/+0x68)",
+        rb"\x80\x78\x08\x00\x74.\x48\x8b\x94\x24....\x48\x89\x50\x60\x48\x8b\x94\x24....\x48\x89\x50\x68",
+        rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24....\x48\x89\x50\x60\x48\x8b\x94\x24....\x48\x89\x50\x68",
     ),
 ]
 
 
 # ---------------------------------------------------------------------------
-# Auto-detection (same rules as the old OpenAG patcher manager/discovery.py)
+# Version-agnostic discovery: locate the Go function by name via gopclntab and
+# scan its machine code for the semantic gate (register/stack-offset agnostic).
+# This is what the original OpenAG patcher does; the static GATES above remain
+# as a fallback.
 # ---------------------------------------------------------------------------
+
+_PCLNTAB_MAGIC_X64 = b"\xf1\xff\xff\xff\x00\x00\x01\x08"
+_VALIDATOR_SYMBOL = b"authclient.(*PersonalAuthValidator).Validate"
+_X64_BASE_REGS = (0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 14, 15)
+
+
+def _pe_sections(data: bytes | mmap.mmap) -> list[tuple[int, int, int, int, int]]:
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_off : pe_off + 4] != b"PE\0\0":
+        return []
+    nsec = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    sec_off = pe_off + 24 + opt_size
+    out: list[tuple[int, int, int, int, int]] = []
+    for i in range(nsec):
+        o = sec_off + i * 40
+        vsize, va, raw_size, raw = struct.unpack_from("<IIII", data, o + 8)
+        chars = struct.unpack_from("<I", data, o + 36)[0]
+        out.append((va, vsize, raw, raw_size, chars))
+    return out
+
+
+def _go_function_range(
+    data: bytes | mmap.mmap, symbol: bytes
+) -> tuple[int, int] | None:
+    """Find a Go function's executable file range via gopclntab (Go 1.18+)."""
+    n = len(data)
+    pos = 0
+    while True:
+        idx = data.find(_PCLNTAB_MAGIC_X64, pos)
+        if idx == -1 or idx + 72 > n:
+            return None
+        pos = idx + 8
+        try:
+            (
+                nfunc,
+                _nfiles,
+                text_start,
+                fn_off,
+                cu_off,
+                file_off,
+                pctab_off,
+                pcln_off,
+            ) = struct.unpack_from("<QQQQQQQQ", data, idx + 8)
+        except struct.error:
+            continue
+        if not (1 <= nfunc <= 10_000_000):
+            continue
+        if not (0x48 <= fn_off < cu_off <= file_off <= pctab_off <= pcln_off):
+            continue
+        ftab = idx + pcln_off
+        ftab_end = ftab + (nfunc + 1) * 8
+        if ftab_end > n:
+            continue
+        first = struct.unpack_from("<I", data, ftab)[0]
+        last = struct.unpack_from("<I", data, ftab + (nfunc - 1) * 8)[0]
+        end = struct.unpack_from("<I", data, ftab + nfunc * 8)[0]
+        if not (first <= last < end):
+            continue
+
+        secs = _pe_sections(data)
+        text_base: int | None = None
+        if text_start:
+            for sva, vsize, raw, raw_size, _ in secs:
+                if sva <= text_start < sva + max(vsize, raw_size):
+                    text_base = raw + (text_start - sva)
+                    break
+        if text_base is None:
+            for sva, vsize, raw, raw_size, chars in secs:
+                if chars & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+                    text_base = raw
+                    break
+        if text_base is None:
+            return None
+
+        fn_start = idx + fn_off
+        fn_end = idx + cu_off
+        needle = symbol + b"\0"
+        target_offs: set[int] = set()
+        search = fn_start
+        while True:
+            hit = data.find(needle, search, fn_end)
+            if hit == -1:
+                break
+            if hit == fn_start or data[hit - 1] == 0x2F:  # start or '/'
+                ns = data.rfind(b"\0", fn_start, hit)
+                name_start = ns + 1 if ns != -1 else fn_start
+                target_offs.add(name_start - fn_start)
+            search = hit + 1
+        if not target_offs:
+            return None
+
+        matches: list[tuple[int, int]] = []
+        for base in (ftab, idx):
+            for i in range(nfunc):
+                entry_off, func_off = struct.unpack_from("<II", data, ftab + i * 8)
+                fpos = base + func_off
+                if fpos + 8 > n:
+                    continue
+                name_off = struct.unpack_from("<i", data, fpos + 4)[0]
+                if name_off in target_offs:
+                    next_off = struct.unpack_from("<I", data, ftab + (i + 1) * 8)[0]
+                    matches.append((text_base + entry_off, text_base + next_off))
+            if matches:
+                break
+        if len(matches) != 1:
+            return None
+        fs, fe = matches[0]
+        if fs >= fe or fe > n:
+            return None
+        return fs, fe
+
+
+def _read_x64_jcc(
+    buf: bytes, pos: int, short_op: int, near_op2: int
+) -> tuple[int, int] | None:
+    if pos + 2 <= len(buf) and buf[pos] == short_op:
+        rel = struct.unpack_from("<b", buf, pos + 1)[0]
+        return pos + 2, pos + 2 + rel
+    if pos + 6 <= len(buf) and buf[pos] == 0x0F and buf[pos + 1] == near_op2:
+        rel = struct.unpack_from("<i", buf, pos + 2)[0]
+        return pos + 6, pos + 6 + rel
+    return None
+
+
+def _match_x64_token_attach(code: bytes, pos: int, base_reg: int) -> int | None:
+    """Match mov tmp,[rsp+disp] ; mov [base_reg+0x60],tmp and return end offset."""
+    limit = len(code)
+    if pos + 8 > limit:
+        return None
+    rex = code[pos]
+    if rex not in (0x48, 0x4C) or code[pos + 1] != 0x8B:
+        return None
+    modrm = code[pos + 2]
+    mod = modrm >> 6
+    if mod == 3 or (modrm & 7) != 4 or code[pos + 3] != 0x24:  # SIB [rsp]
+        return None
+    disp_len = 0 if mod == 0 else (1 if mod == 1 else 4)
+    tmp_reg = ((modrm >> 3) & 7) + (8 if rex == 0x4C else 0)
+    store_pos = pos + 4 + disp_len
+    if store_pos + 4 > limit:
+        return None
+    store_rex = 0x48 | (4 if tmp_reg >= 8 else 0) | (1 if base_reg >= 8 else 0)
+    store_modrm = 0x40 | ((tmp_reg & 7) << 3) | (base_reg & 7)
+    if code[store_pos : store_pos + 4] != bytes((store_rex, 0x89, store_modrm, 0x60)):
+        return None
+    return store_pos + 4
+
+
+def _scan_validator_x64_code(
+    code: bytes, func_start: int
+) -> tuple[str, int, bytes] | None:
+    """Locate the Validate gate (x64, register & stack-offset agnostic).
+
+    Matches: cmp byte[reg+8],0 ; je skip ; mov tmp,[rsp+disp] ; mov [reg+0x60],tmp
+    -> mov byte[reg+8],1 ; nop*jump_len (forces hasValidAuth=true).
+    """
+    matches: list[tuple[str, int, bytes]] = []
+    limit = len(code)
+    for pos in range(limit - 12):
+        if code[pos] == 0x41 and pos + 5 <= limit and code[pos + 1] in (0x80, 0xC6):
+            op = code[pos + 1]
+            modrm = code[pos + 2]
+            imm_off = pos + 3
+            prefix_len = 5
+            reg_hi = 8
+        elif code[pos] in (0x80, 0xC6) and pos + 4 <= limit:
+            op = code[pos]
+            modrm = code[pos + 1]
+            imm_off = pos + 2
+            prefix_len = 4
+            reg_hi = 0
+        else:
+            continue
+        low = modrm & 7
+        reg = low + reg_hi
+        if reg not in _X64_BASE_REGS:
+            continue
+        if op == 0x80 and (modrm & 0xF8) == 0x78 and code[imm_off : imm_off + 2] == b"\x08\x00":
+            je = _read_x64_jcc(code, pos + prefix_len, 0x74, 0x84)
+            if je is None:
+                continue
+            after_jcc, je_target = je
+            after_store = _match_x64_token_attach(code, after_jcc, reg)
+            if after_store is None or not (after_store <= je_target < limit):
+                continue
+            jump_len = after_jcc - (pos + prefix_len)
+            mov_head = (
+                bytes((0x41, 0xC6, 0x40 | low, 0x08, 0x01))
+                if reg_hi
+                else bytes((0xC6, 0x40 | low, 0x08, 0x01))
+            )
+            matches.append(("unpatched", func_start + pos, mov_head + b"\x90" * jump_len))
+        elif op == 0xC6 and (modrm & 0xF8) == 0x40 and code[imm_off : imm_off + 2] == b"\x08\x01":
+            for jump_len in (2, 6):
+                after_nops = pos + prefix_len + jump_len
+                if code[pos + prefix_len : after_nops] != b"\x90" * jump_len:
+                    continue
+                if _match_x64_token_attach(code, after_nops, reg) is not None:
+                    matches.append(
+                        ("patched", func_start + pos, bytes(code[pos:after_nops]))
+                    )
+                    break
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise RuntimeError(
+            "gate signature is not unique for Go validator scan; refusing to patch"
+        )
+    return matches[0]
+
+
+def resolve_go_gate(
+    data: bytes | mmap.mmap,
+) -> tuple[str, int, str, bytes] | None:
+    """Symbol-scoped, version-agnostic gate resolution."""
+    rng = _go_function_range(data, _VALIDATOR_SYMBOL)
+    if rng is None:
+        return None
+    func_start, func_end = rng
+    res = _scan_validator_x64_code(bytes(data[func_start:func_end]), func_start)
+    if res is None:
+        return None
+    state, off, fix = res
+    desc = "Go symbol scan: authclient.(*PersonalAuthValidator).Validate"
+    return state, off, desc, fix
+
+
+def detect(data: bytes | mmap.mmap) -> tuple[str, int | None, str | None, bytes | None]:
+    """Return (state, offset, description, fix_bytes)."""
+    try:
+        res = resolve_go_gate(data)
+    except RuntimeError:
+        raise
+    if res is not None:
+        return res
+    for gate in GATES:
+        try:
+            found = gate.find(data)
+        except RuntimeError as e:
+            raise RuntimeError(str(e)) from e
+        if found is not None:
+            state, off = found
+            return state, off, gate.name, FIX
+    return "unknown", None, None, None
+
 
 def clean_path(raw_path: str) -> str:
     return raw_path.strip().strip('"').strip("'")
@@ -253,18 +511,6 @@ def read_version(server: Path) -> str | None:
         return None
 
 
-def detect(data: bytes | mmap.mmap) -> tuple[str, int | None, Gate | None]:
-    for gate in GATES:
-        try:
-            found = gate.find(data)
-        except RuntimeError as e:
-            raise RuntimeError(str(e)) from e
-        if found is not None:
-            state, off = found
-            return state, off, gate
-    return "unknown", None, None
-
-
 def file_equal(a: Path, b: Path) -> bool:
     with open(a, "rb") as fa, open(b, "rb") as fb:
         while True:
@@ -315,19 +561,24 @@ def main() -> int:
     with open(target, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            state, off, gate = detect(mm)
+            state, off, gate, fix = detect(mm)
+            orig = (
+                bytes(mm[off : off + len(fix)])
+                if state == "unpatched" and off is not None and fix is not None
+                else b""
+            )
         finally:
             mm.close()
 
     if state == "patched":
-        print(f"Status : already patched ({gate.name}) at file 0x{off:x}")
+        print(f"Status : already patched ({gate}) at file 0x{off:x}")
         return 0
-    if state != "unpatched" or off is None or gate is None:
+    if state != "unpatched" or off is None or gate is None or not fix:
         print("Status : gate signature not found (unsupported build)")
         return 1
 
     print("Status : unpatched")
-    print(f"Gate   : {gate.name}")
+    print(f"Gate   : {gate}")
     print(f"Offset : file 0x{off:x}")
     print(f"Before : {hexdump_at(off, target)}")
 
@@ -349,13 +600,13 @@ def main() -> int:
     # Verify original bytes right before writing.
     with open(target, "rb") as f:
         f.seek(off)
-        orig = f.read(len(FIX))
-    if orig[:5] != b"\x80\x78\x08\x00\x74":
-        raise RuntimeError(f"unexpected bytes before patch: {orig.hex()}")
+        cur = f.read(len(fix))
+    if cur != orig:
+        raise RuntimeError(f"unexpected bytes before patch: {cur.hex()}")
 
     with open(target, "r+b") as f:
         f.seek(off)
-        f.write(FIX)
+        f.write(fix)
         f.flush()
         os.fsync(f.fileno())
 
@@ -363,15 +614,15 @@ def main() -> int:
     with open(target, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            state2, off2, gate2 = detect(mm)
+            state2, off2, gate2, _ = detect(mm)
             after_bytes = bytes(mm[off : off + 24])
         finally:
             mm.close()
-    if state2 != "patched" or gate2 is None:
+    if state2 != "patched" or gate2 is None or off2 is None:
         raise RuntimeError("verification failed after write")
 
     print(f"After  : {after_bytes.hex()}")
-    print(f"Result : PATCH COMPLETE ({gate2.name}) at file 0x{off2:x}")
+    print(f"Result : PATCH COMPLETE ({gate2}) at file 0x{off2:x}")
     print("Restart Antigravity for the change to take effect.")
     return 0
 
