@@ -311,23 +311,153 @@ def resolve_go_gate(
     return state, off, desc, fix
 
 
-def detect(data: bytes | mmap.mmap) -> tuple[str, int | None, str | None, bytes | None]:
-    """Return (state, offset, description, fix_bytes)."""
-    try:
-        res = resolve_go_gate(data)
-    except RuntimeError:
-        raise
+# ---------------------------------------------------------------------------
+# CLI eligibility-screen gate: backend.(*ServerBackend).handleAuthResult.func1
+# (only present in agy.exe; neutralizes the local "Eligibility Check" screen)
+# ---------------------------------------------------------------------------
+
+_CLI_HANDLE_AUTH_SYMBOL = b"backend.(*ServerBackend).handleAuthResult.func1"
+_CLI_INELIGIBLE_SYMBOL = b"backend.IneligibilityFromResult"
+
+_X64_NOPS = (
+    b"\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    b"\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    b"\x0f\x1f\x80\x00\x00\x00\x00",
+    b"\x66\x0f\x1f\x44\x00\x00",
+    b"\x0f\x1f\x44\x00\x00",
+    b"\x0f\x1f\x40\x00",
+    b"\x0f\x1f\x00",
+    b"\x66\x90",
+    b"\x90",
+)
+
+
+def _skip_x64_nops(buf: bytes, pos: int, max_bytes: int = 16) -> int:
+    limit = min(len(buf), pos + max_bytes)
+    while pos < limit:
+        for nop in _X64_NOPS:
+            if pos + len(nop) <= limit and buf[pos : pos + len(nop)] == nop:
+                pos += len(nop)
+                break
+        else:
+            break
+    return pos
+
+
+def _scan_cli_x64_code(
+    code: bytes, func_start: int, inelig_off: int
+) -> tuple[str, int, bytes] | None:
+    """Locate the CLI eligibility gate inside handleAuthResult.func1 (x64).
+
+    Matches: test reg,reg ; je eligible ; (cmp byte[reg+8],0 | test reg,reg ; nop*) ;
+    jne eligible ; [mov rax,reg] ; [nop*] ; call IneligibilityFromResult.
+    """
+    matches: list[tuple[str, int, bytes]] = []
+    limit = len(code)
+    for pos in range(limit - 12):
+        rex = code[pos]
+        if rex not in (0x48, 0x4D) or code[pos + 1] != 0x85:
+            continue
+        modrm = code[pos + 2]
+        if (modrm & 0xC0) != 0xC0:
+            continue
+        low = modrm & 7
+        if ((modrm >> 3) & 7) != low:
+            continue
+        reg = low + (8 if rex == 0x4D else 0)
+        if reg not in _X64_BASE_REGS:
+            continue
+        je = _read_x64_jcc(code, pos + 3, 0x74, 0x84)
+        if je is None:
+            continue
+        cmp_pos, je_target = je
+        if reg < 8:
+            cmp_bytes = bytes((0x80, 0x78 | reg, 0x08, 0x00))
+            fix_bytes = bytes((0x48, 0x85, modrm, 0x90))
+            mov_to_rax = b"" if reg == 0 else bytes((0x48, 0x89, 0xC0 | (reg << 3)))
+        else:
+            cmp_bytes = bytes((0x41, 0x80, 0x78 | low, 0x08, 0x00))
+            fix_bytes = bytes((0x4D, 0x85, modrm, 0x90, 0x90))
+            mov_to_rax = bytes((0x4C, 0x89, 0xC0 | (low << 3)))
+        flag_slice = code[cmp_pos : cmp_pos + len(cmp_bytes)]
+        if flag_slice == cmp_bytes:
+            state = "unpatched"
+        elif flag_slice == fix_bytes:
+            state = "patched"
+        else:
+            continue
+        jne = _read_x64_jcc(code, cmp_pos + len(cmp_bytes), 0x75, 0x85)
+        if jne is None:
+            continue
+        after_jne, jne_target = jne
+        if jne_target != je_target or not (after_jne < je_target < limit):
+            continue
+        p = after_jne
+        if mov_to_rax:
+            if code[p : p + len(mov_to_rax)] != mov_to_rax:
+                continue
+            p += len(mov_to_rax)
+        p = _skip_x64_nops(code, p)
+        if p + 5 > limit or code[p] != 0xE8:
+            continue
+        call_rel = struct.unpack_from("<i", code, p + 1)[0]
+        if func_start + p + 5 + call_rel != inelig_off:
+            continue
+        matches.append((state, func_start + cmp_pos, fix_bytes))
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise RuntimeError(
+            "CLI eligibility gate is not unique; refusing to patch"
+        )
+    return matches[0]
+
+
+def resolve_cli_gate(
+    data: bytes | mmap.mmap,
+) -> tuple[str, str, int, bytes] | None:
+    rng = _go_function_range(data, _CLI_HANDLE_AUTH_SYMBOL)
+    if rng is None:
+        return None
+    inelig = _go_function_range(data, _CLI_INELIGIBLE_SYMBOL)
+    if inelig is None:
+        return None
+    func_start, func_end = rng
+    res = _scan_cli_x64_code(bytes(data[func_start:func_end]), func_start, inelig[0])
+    if res is None:
+        return None
+    state, off, fix = res
+    desc = "Go symbol scan: backend.(*ServerBackend).handleAuthResult.func1"
+    return desc, state, off, fix
+
+
+def resolve_validate_gate(
+    data: bytes | mmap.mmap,
+) -> tuple[str, str, int, bytes] | None:
+    """Resolve PersonalAuthValidator.Validate gate (generic scan, static fallback)."""
+    res = resolve_go_gate(data)
     if res is not None:
-        return res
+        state, off, desc, fix = res
+        return desc, state, off, fix
     for gate in GATES:
-        try:
-            found = gate.find(data)
-        except RuntimeError as e:
-            raise RuntimeError(str(e)) from e
+        found = gate.find(data)
         if found is not None:
             state, off = found
-            return state, off, gate.name, FIX
-    return "unknown", None, None, None
+            return gate.name, state, off, FIX
+    return None
+
+
+def detect(data: bytes | mmap.mmap) -> list[tuple[str, str, int, bytes]]:
+    """Return all applicable gates as [(desc, state, offset, fix_bytes)]."""
+    gates: list[tuple[str, str, int, bytes]] = []
+    validate = resolve_validate_gate(data)
+    if validate is not None:
+        gates.append(validate)
+    cli = resolve_cli_gate(data)
+    if cli is not None:
+        gates.append(cli)
+    return gates
+
 
 
 def clean_path(raw_path: str) -> str:
@@ -614,26 +744,31 @@ def patch_one(target: Path, dry_run: bool) -> int:
     with open(target, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            state, off, gate, fix = detect(mm)
-            orig = (
+            gates = detect(mm)
+            origs = [
                 bytes(mm[off : off + len(fix)])
-                if state == "unpatched" and off is not None and fix is not None
-                else b""
-            )
+                for desc, state, off, fix in gates
+                if state == "unpatched"
+            ]
         finally:
             mm.close()
 
-    if state == "patched":
-        print(f"Status : already patched ({gate}) at file 0x{off:x}")
-        return 0
-    if state != "unpatched" or off is None or gate is None or not fix:
+    if not gates:
         print("Status : gate signature not found (unsupported build)")
         return 1
 
-    print("Status : unpatched")
-    print(f"Gate   : {gate}")
-    print(f"Offset : file 0x{off:x}")
-    print(f"Before : {hexdump_at(off, target)}")
+    if all(g[1] == "patched" for g in gates):
+        print("Status : already patched")
+        for desc, state, off, fix in gates:
+            print(f"Gate   : {desc} at file 0x{off:x}")
+        return 0
+
+    any_patched = any(g[1] == "patched" for g in gates)
+    print("Status : " + ("partially patched" if any_patched else "unpatched"))
+    for desc, state, off, fix in gates:
+        print(f"Gate   : {desc} -> {state} at file 0x{off:x}")
+        if state == "unpatched":
+            print(f"Before : {hexdump_at(off, target)}")
 
     if dry_run:
         print("Dry run: no changes written.")
@@ -650,25 +785,25 @@ def patch_one(target: Path, dry_run: bool) -> int:
 
     bak = Path(str(target) + ".agybak")
     if bak.exists() and bak.stat().st_size == size:
-        if file_equal(target, bak):
-            print(f"Backup : existing {bak}")
-        else:
-            print(f"Backup : stale, refreshing {bak}")
-            shutil.copy2(target, bak)
+        print(f"Backup : existing {bak}")
     else:
         print(f"Backup : creating {bak}")
         shutil.copy2(target, bak)
 
-    # Verify original bytes right before writing.
+    unpatched = [g for g in gates if g[1] == "unpatched"]
+
+    # Verify original bytes right before writing each gate.
     with open(target, "rb") as f:
-        f.seek(off)
-        cur = f.read(len(fix))
-    if cur != orig:
-        raise RuntimeError(f"unexpected bytes before patch: {cur.hex()}")
+        for (desc, state, off, fix), orig in zip(unpatched, origs):
+            f.seek(off)
+            cur = f.read(len(fix))
+            if cur != orig:
+                raise RuntimeError(f"unexpected bytes before patch ({desc}): {cur.hex()}")
 
     with open(target, "r+b") as f:
-        f.seek(off)
-        f.write(fix)
+        for desc, state, off, fix in unpatched:
+            f.seek(off)
+            f.write(fix)
         f.flush()
         os.fsync(f.fileno())
 
@@ -676,15 +811,19 @@ def patch_one(target: Path, dry_run: bool) -> int:
     with open(target, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            state2, off2, gate2, _ = detect(mm)
-            after_bytes = bytes(mm[off : off + 24])
+            gates2 = detect(mm)
+            after = (
+                bytes(mm[gates2[0][2] : gates2[0][2] + 24]) if gates2 else b""
+            )
         finally:
             mm.close()
-    if state2 != "patched" or gate2 is None or off2 is None:
+    if len(gates2) != len(gates) or not all(g[1] == "patched" for g in gates2):
         raise RuntimeError("verification failed after write")
 
-    print(f"After  : {after_bytes.hex()}")
-    print(f"Result : PATCH COMPLETE ({gate2}) at file 0x{off2:x}")
+    print(f"After  : {after.hex()}")
+    print("Result : PATCH COMPLETE")
+    for desc, state, off, fix in gates2:
+        print(f"  - {desc} at file 0x{off:x}")
     print("Restart Antigravity / CLI session for the change to take effect.")
     return 0
 

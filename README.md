@@ -8,7 +8,7 @@ A version-agnostic patch utility for **Antigravity 2.x on Windows x64**, coverin
 
 ## 功能特性
 
-- **跨版本自动定位**：不依赖写死的文件偏移或固定字节签名。通过解析 Go 的 `gopclntab`，按符号名定位 `authclient.(*PersonalAuthValidator).Validate`，并在函数内部按指令语义匹配目标校验门（寄存器、栈偏移无关）。
+- **跨版本自动定位**：不依赖写死的文件偏移或固定字节签名。通过解析 Go 的 `gopclntab`，按符号名定位 `authclient.(*PersonalAuthValidator).Validate`（以及 CLI 专属的 `backend.(*ServerBackend).handleAuthResult.func1`），并在函数内部按指令语义匹配目标校验门（寄存器、栈偏移无关）。
 - **静态签名兜底**：内置旧版 OpenAG 兼容签名以及 2.41.3、2.43.1+ 布局的正则签名，当符号扫描不可用时自动回退。
 - **自动探测安装路径**：桌面端依次检查 `PATH`、注册表卸载项、`%LOCALAPPDATA%\Programs`、`%PROGRAMFILES%`、`%ProgramData%`、`%APPDATA%`、Scoop 等常见位置；CLI 端自动查找 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.gemini/bin/agy.exe` 以及 `PATH` 中的 `agy`，并同时处理所有找到的副本。
 - **安全可靠**：修改前逐字节校验原始指令，修改后重新扫描验证；重复运行幂等（已打补丁会直接提示）。
@@ -21,7 +21,7 @@ A version-agnostic patch utility for **Antigravity 2.x on Windows x64**, coverin
 | --- | --- | --- |
 | 2.41.3 | Windows x64 | 已验证 |
 | 2.43.1 | Windows x64 | 已验证 |
-| Antigravity CLI 1.6.4 (`agy.exe`) | Windows x64 | 已验证 |
+| Antigravity CLI 1.6.4 (`agy.exe`) | Windows x64 | 已验证（Validate + CLI eligibility 双 gate） |
 
 只要 `PersonalAuthValidator.Validate` 符号与校验门语义未变化，后续版本通常无需更新脚本即可自动适配。
 
@@ -68,7 +68,7 @@ python fix_antigravity2_patch.py --dry-run        # 仅检测
 
 ## 工作原理
 
-1. 定位目标（桌面端 `resources/bin/language_server.exe` 与/或 CLI `agy.exe`）并校验 PE 架构为 x64。两者共用同一个 `PersonalAuthValidator.Validate` 校验门。
+1. 定位目标（桌面端 `resources/bin/language_server.exe` 与/或 CLI `agy.exe`）并校验 PE 架构为 x64。桌面端使用 `authclient.(*PersonalAuthValidator).Validate` 校验门；CLI 还会额外处理本地 “Eligibility Check” 选择门 `backend.(*ServerBackend).handleAuthResult.func1`（把 `cmp byte [reg+8],0; jne eligible` 改写为 `test reg,reg; nop`），两个 gate 都会检测并打补丁。
 2. 解析 PE 段表与 Go `gopclntab`，通过函数名查找 `authclient.(*PersonalAuthValidator).Validate`。
 3. 在该函数机器码中匹配语义模式：
 
@@ -115,6 +115,7 @@ python -m PyInstaller --noconfirm --clean --onefile --console --name Fix_Antigra
 ## 注意事项
 
 - 打补丁前必须关闭 Antigravity 及 `language_server.exe`；CLI 的 `agy.exe` 若正在运行同样需先退出，否则文件被占用会导致写入失败。
+- CLI 只有一个 gate 被 patch 时（例如旧版工具）仍可能显示 `Eligibility check failed`，请使用本工具重新运行以补齐 `handleAuthResult.func1` 处的第二个 gate。
 - 本工具直接修改本地程序文件，可能因 Antigravity 后续更新而失效；更新后重新运行即可。
 - 请在遵守当地法律法规及软件许可条款的前提下使用。
 
