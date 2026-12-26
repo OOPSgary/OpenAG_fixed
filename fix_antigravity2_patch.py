@@ -455,21 +455,73 @@ def find_manager_binary() -> Path | None:
     return Path(deduped[0]) if deduped else None
 
 
-def find_target(path: str | Path | None) -> Path:
+def find_cli_binaries() -> list[Path]:
+    """Locate Antigravity CLI / extension binaries (agy / agy.exe)."""
+    name = "agy" + (".exe" if os.name == "nt" else "")
+    home = os.path.expanduser("~")
+    cands: list[str] = [os.path.join(home, ".gemini", "bin", name)]
+    if os.name == "nt":
+        for var in ("LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(var)
+            if base:
+                cands.append(os.path.join(base, "agy", "bin", name))
+                cands.append(os.path.join(base, "Programs", "agy", "bin", name))
+    else:
+        cands.append(os.path.join(home, ".local", "share", "agy", "bin", name))
+    w = shutil.which("agy")
+    if w:
+        cands.append(w)
+    existing = [p for p in cands if os.path.isfile(p)]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in sorted(existing, key=lambda x: os.path.getmtime(x), reverse=True):
+        key = os.path.normcase(os.path.realpath(p))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Path(p))
+    return out
+
+
+def _kind_of(target: Path) -> str:
+    name = target.name.lower()
+    if "language_server" in name:
+        return "Antigravity app (language_server)"
+    if "agy" in name:
+        return "Antigravity CLI (agy)"
+    return "target"
+
+
+def find_targets(path: str | Path | None) -> list[tuple[Path, str]]:
+    """Return [(path, kind)] to patch. With no path, auto-detect both the
+    desktop app's language_server and the CLI's agy.exe."""
     if path is None:
+        out: list[tuple[Path, str]] = []
+        seen: set[str] = set()
         detected = find_manager_binary()
-        if detected is None:
+        if detected is not None:
+            print(f"Auto-detected Antigravity app: {detected}")
+            out.append((detected, "Antigravity app (language_server)"))
+            seen.add(os.path.normcase(os.path.realpath(detected)))
+        for cli in find_cli_binaries():
+            key = os.path.normcase(os.path.realpath(cli))
+            if key in seen:
+                continue
+            seen.add(key)
+            print(f"Auto-detected Antigravity CLI: {cli}")
+            out.append((cli, "Antigravity CLI (agy)"))
+        if not out:
             raise FileNotFoundError(
-                "Antigravity language_server not found automatically; "
-                "pass the Antigravity installation folder or language_server path"
+                "Antigravity language_server / agy.exe not found automatically; "
+                "pass the Antigravity installation folder, language_server path or agy.exe path"
             )
-        print(f"Auto-detected Antigravity: {detected}")
-        return detected
+        return out
 
     p = Path(path)
     if p.is_file():
-        return p
+        return [(p, _kind_of(p))]
     if p.is_dir():
+        found: list[tuple[Path, str]] = []
         for rel in (
             Path("resources/bin/language_server.exe"),
             Path("resources/bin/language_server"),
@@ -478,8 +530,16 @@ def find_target(path: str | Path | None) -> Path:
         ):
             q = p / rel
             if q.is_file():
-                return q
-    raise FileNotFoundError(f"language_server target not found under: {path}")
+                found.append((q, "Antigravity app (language_server)"))
+                break
+        for rel in (Path("agy") + (".exe" if os.name == "nt" else ""), Path("bin") / ("agy" + (".exe" if os.name == "nt" else ""))):
+            q = p / rel
+            if q.is_file():
+                found.append((q, "Antigravity CLI (agy)"))
+                break
+        if found:
+            return found
+    raise FileNotFoundError(f"Antigravity target not found under: {path}")
 
 
 def pe_machine(data: bytes) -> int:
@@ -492,6 +552,12 @@ def pe_machine(data: bytes) -> int:
 
 
 def read_version(server: Path) -> str | None:
+    meta = server.parent / "agy.version.json"
+    if meta.is_file():
+        try:
+            return "agy " + str(json.loads(meta.read_text(encoding="utf-8")).get("version", "?"))
+        except Exception:
+            pass
     cur = server.parent
     for _ in range(8):
         asar = cur / "app.asar"
@@ -528,20 +594,7 @@ def hexdump_at(off: int, target: Path, n: int = 24) -> str:
         return f.read(n).hex()
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(
-        description="Fix/patch Antigravity 2.0 language_server.exe (auto-detects install path if omitted)"
-    )
-    ap.add_argument(
-        "target",
-        nargs="?",
-        default=None,
-        help="optional language_server.exe or Antigravity installation folder",
-    )
-    ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
-
-    target = find_target(args.target)
+def patch_one(target: Path, dry_run: bool) -> int:
     size = target.stat().st_size
     version = read_version(target)
     print(f"Target : {target}")
@@ -549,7 +602,7 @@ def main() -> int:
     if version:
         print(f"Version: {version}")
 
-    # Quick architecture sanity check without loading all 239MB twice.
+    # Quick architecture sanity check without loading the whole binary twice.
     with open(target, "rb") as f:
         head = f.read(0x1000)
     machine = pe_machine(head)
@@ -582,9 +635,18 @@ def main() -> int:
     print(f"Offset : file 0x{off:x}")
     print(f"Before : {hexdump_at(off, target)}")
 
-    if args.dry_run:
+    if dry_run:
         print("Dry run: no changes written.")
         return 0
+
+    # Fail before creating a backup if the binary is in use.
+    try:
+        with open(target, "r+b"):
+            pass
+    except PermissionError as exc:
+        raise RuntimeError(
+            f"target is in use; close Antigravity / language_server / agy first: {target}"
+        ) from exc
 
     bak = Path(str(target) + ".agybak")
     if bak.exists() and bak.stat().st_size == size:
@@ -623,8 +685,40 @@ def main() -> int:
 
     print(f"After  : {after_bytes.hex()}")
     print(f"Result : PATCH COMPLETE ({gate2}) at file 0x{off2:x}")
-    print("Restart Antigravity for the change to take effect.")
+    print("Restart Antigravity / CLI session for the change to take effect.")
     return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=(
+            "Patch Antigravity app language_server.exe and/or CLI agy.exe "
+            "(auto-detects installed locations if no target is given)"
+        )
+    )
+    ap.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="optional language_server.exe, agy.exe, or Antigravity installation folder",
+    )
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    targets = find_targets(args.target)
+    rc = 0
+    for i, (target, kind) in enumerate(targets):
+        if i:
+            print()
+        print(f"[{kind}]")
+        try:
+            res = patch_one(target, args.dry_run)
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            res = 1
+        if res:
+            rc = res
+    return rc
 
 
 if __name__ == "__main__":

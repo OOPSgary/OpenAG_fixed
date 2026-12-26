@@ -1,6 +1,6 @@
 # OpenAG Fixed
 
-A version-agnostic patch utility for **Antigravity 2.x on Windows x64** (`resources/bin/language_server.exe`).
+A version-agnostic patch utility for **Antigravity 2.x on Windows x64**, covering both the desktop app (`resources/bin/language_server.exe`) and the CLI / extension binary (`agy.exe`).
 
 > 本项目仅供学习、研究与个人研究使用，请支持官方正版服务。
 
@@ -10,7 +10,7 @@ A version-agnostic patch utility for **Antigravity 2.x on Windows x64** (`resour
 
 - **跨版本自动定位**：不依赖写死的文件偏移或固定字节签名。通过解析 Go 的 `gopclntab`，按符号名定位 `authclient.(*PersonalAuthValidator).Validate`，并在函数内部按指令语义匹配目标校验门（寄存器、栈偏移无关）。
 - **静态签名兜底**：内置旧版 OpenAG 兼容签名以及 2.41.3、2.43.1+ 布局的正则签名，当符号扫描不可用时自动回退。
-- **自动探测安装路径**：依次检查 `PATH`、注册表卸载项、`%LOCALAPPDATA%\Programs`、`%PROGRAMFILES%`、`%ProgramData%`、`%APPDATA%`、Scoop 等常见位置。
+- **自动探测安装路径**：桌面端依次检查 `PATH`、注册表卸载项、`%LOCALAPPDATA%\Programs`、`%PROGRAMFILES%`、`%ProgramData%`、`%APPDATA%`、Scoop 等常见位置；CLI 端自动查找 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.gemini/bin/agy.exe` 以及 `PATH` 中的 `agy`，并同时处理所有找到的副本。
 - **安全可靠**：修改前逐字节校验原始指令，修改后重新扫描验证；重复运行幂等（已打补丁会直接提示）。
 - **自动备份**：首次打补丁时生成 `language_server.exe.agybak`，便于随时还原。
 - **零第三方依赖**：脚本仅使用 Python 标准库，可打包为单文件可执行程序。
@@ -21,6 +21,7 @@ A version-agnostic patch utility for **Antigravity 2.x on Windows x64** (`resour
 | --- | --- | --- |
 | 2.41.3 | Windows x64 | 已验证 |
 | 2.43.1 | Windows x64 | 已验证 |
+| Antigravity CLI 1.6.4 (`agy.exe`) | Windows x64 | 已验证 |
 
 只要 `PersonalAuthValidator.Validate` 符号与校验门语义未变化，后续版本通常无需更新脚本即可自动适配。
 
@@ -35,7 +36,7 @@ A version-agnostic patch utility for **Antigravity 2.x on Windows x64** (`resour
    Fix_Antigravity2_Patch_Windows_x64.exe
    ```
 
-   程序会自动探测本机 Antigravity 安装位置并执行补丁。
+   程序会自动探测本机 Antigravity 桌面端（`language_server.exe`）与 CLI（`agy.exe`）的所有副本并依次执行补丁；已打补丁或文件被占用的目标会单独提示。
 
 3. 重新启动 Antigravity 即可生效。
 
@@ -47,6 +48,9 @@ Fix_Antigravity2_Patch_Windows_x64.exe "C:\Users\<user>\AppData\Local\Programs\a
 
 # 指定 language_server.exe
 Fix_Antigravity2_Patch_Windows_x64.exe "C:\Users\<user>\AppData\Local\Programs\antigravity\resources\bin\language_server.exe"
+
+# 指定 agy.exe
+Fix_Antigravity2_Patch_Windows_x64.exe "C:\Users\<user>\.gemini\bin\agy.exe"
 
 # 仅检测不写入
 Fix_Antigravity2_Patch_Windows_x64.exe --dry-run
@@ -64,7 +68,7 @@ python fix_antigravity2_patch.py --dry-run        # 仅检测
 
 ## 工作原理
 
-1. 定位目标 `resources/bin/language_server.exe` 并校验 PE 架构为 x64。
+1. 定位目标（桌面端 `resources/bin/language_server.exe` 与/或 CLI `agy.exe`）并校验 PE 架构为 x64。两者共用同一个 `PersonalAuthValidator.Validate` 校验门。
 2. 解析 PE 段表与 Go `gopclntab`，通过函数名查找 `authclient.(*PersonalAuthValidator).Validate`。
 3. 在该函数机器码中匹配语义模式：
 
@@ -102,7 +106,7 @@ python -m PyInstaller --noconfirm --clean --onefile --console --name Fix_Antigra
 ## 仓库结构
 
 ```text
-├── fix_antigravity2_patch.py               # 补丁脚本源码
+├── fix_antigravity2_patch.py               # 补丁脚本源码（支持 language_server.exe 与 agy.exe）
 ├── Fix_Antigravity2_Patch_Windows_x64.exe  # 预编译单文件可执行程序
 ├── LICENSE
 └── README.md
@@ -110,7 +114,7 @@ python -m PyInstaller --noconfirm --clean --onefile --console --name Fix_Antigra
 
 ## 注意事项
 
-- 打补丁前必须关闭 Antigravity 及 `language_server.exe`，否则文件被占用会导致写入失败。
+- 打补丁前必须关闭 Antigravity 及 `language_server.exe`；CLI 的 `agy.exe` 若正在运行同样需先退出，否则文件被占用会导致写入失败。
 - 本工具直接修改本地程序文件，可能因 Antigravity 后续更新而失效；更新后重新运行即可。
 - 请在遵守当地法律法规及软件许可条款的前提下使用。
 
